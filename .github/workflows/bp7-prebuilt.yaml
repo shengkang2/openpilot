@@ -13,9 +13,8 @@ name: bp7 prebuilt
 # 装到设备后仍需在设备上编译（设备内存小，但 scons -j2 已被验证可行）。
 
 on:
-  push:
-    branches: [ 'bp7*' ]
-    tags: [ 'bp7-release/*' ]
+  # 注意：不再随 push 自动跑。此前的 git lfs pull 依赖上游 gitlab LFS（fork 无写权限），
+  # 每次 push bp7* 都会失败并给提交者发失败邮件。需要出包时手动触发即可。
   workflow_dispatch:
     inputs:
       publish:
@@ -41,8 +40,14 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: git lfs pull
-        run: git lfs pull
+      - name: git lfs pull (best effort)
+        # .lfsconfig 指向上游 sunnypilot 的 gitlab LFS，fork 无写权限，必然失败。
+        # 源码包里需要的内容（字库/提示音）已在 .gitattributes 里排除 LFS，随源码直接落地，
+        # 所以这里失败不影响产物，仅容错处理。
+        continue-on-error: true
+        run: |
+          git lfs pull \
+            || GIT_LFS_SKIP_SMUDGE=1 echo "lfs pull failed, continuing with pointers" 
 
       - name: Setup Python
         uses: actions/setup-python@v5
