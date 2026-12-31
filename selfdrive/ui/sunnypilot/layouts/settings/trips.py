@@ -168,6 +168,7 @@ class TripsLayout(Widget):
 
     seg_cache = self._load_seg_cache()
     new_cache = {}
+    segs = []  # (route, mtime, seg_dist_m, seg_sec) —— 供 route 级"近一周"判定（2026-12-31）
 
     for d in sorted(glob.glob("/data/media/0/realdata/*")):
       if not os.path.isdir(d):
@@ -181,7 +182,6 @@ class TripsLayout(Widget):
       except OSError:
         continue
 
-      in_week = (now - mtime) < 7 * 86400
       seg_dist = 0.0
       seg_sec = 0.0
 
@@ -220,6 +220,22 @@ class TripsLayout(Widget):
 
       dist_m += seg_dist
       total_sec += seg_sec
+      segs.append((route, mtime, seg_dist, seg_sec))
+
+    # 只写回当前仍存在的目录，已被回收的旧条目自动清理，缓存不会无限膨胀
+    if new_cache and new_cache != seg_cache:
+      self._save_seg_cache(new_cache)
+
+    # BP fix (2026-12-31): "近一周"判定从「单段目录 mtime」改为「route 最新一段的 mtime」。
+    # 本机 RTC 每次开机先回到 3-24（NTP 同步前录的头几段 mtime 全是 3-24 13:46），
+    # 这些段原先被排除在 week 之外，PAST WEEK 少算约 1.3 km / 13 分钟；
+    # 改成 route 级后，只要 route 有段落在近 7 天，整条 route 的段都计入 week。
+    route_mtime = {}
+    for route, mtime, _sd, _ss in segs:
+      if route not in route_mtime or mtime > route_mtime[route]:
+        route_mtime[route] = mtime
+    for route, mtime, seg_dist, seg_sec in segs:
+      in_week = (now - route_mtime[route]) < 7 * 86400
       if route not in seen:
         seen.add(route)
         routes += 1
@@ -228,10 +244,6 @@ class TripsLayout(Widget):
       if in_week:
         week_dist_m += seg_dist
         week_sec += seg_sec
-
-    # 只写回当前仍存在的目录，已被回收的旧条目自动清理，缓存不会无限膨胀
-    if new_cache and new_cache != seg_cache:
-      self._save_seg_cache(new_cache)
 
     return {
       "all": {"routes": routes, "distance": dist_m / 1609.344, "minutes": int(total_sec / 60)},
@@ -355,7 +367,11 @@ class TripsLayout(Widget):
     routes = int(data.get("routes", 0))
     distance = data.get("distance", 0)
     distance_str = str(int(distance * CV.MPH_TO_KPH)) if is_metric else str(int(distance))
-    hours = int(data.get("minutes", 0) / 60)
+    # BP fix (2026-12-31): 与主页 drive_stats 对齐。原先 int() 截断（92 分钟显示 1 小时、
+    # 主页显示 1.5 小时），两个页面数字对不上。改为保留一位小数，>=100 小时取整。
+    _minutes = float(data.get("minutes", 0) or 0)
+    _hours = _minutes / 60.0
+    hours = f"{_hours:.1f}" if _hours < 100.0 else str(int(round(_hours)))
 
     dist_unit = tr("KM") if is_metric else tr("Miles")
 
