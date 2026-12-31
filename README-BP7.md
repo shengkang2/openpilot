@@ -585,3 +585,4 @@ AGNOS 18.x 的 `/usr/local/venv` 里 capnproto 是半装状态（dist-info 在�
 | 2026-12-31 | 补交 11-15 设备改动：`modeld_v2` 换模型兼容护栏（坏 pkl/缺 slot/冻结输出→自动回退 stock runner）；`blendful_probe` 返回 `apply()` |
 | 2026-12-31 | 补交 11-15 设备改动：息屏改回 `brightness=0`，去掉克隆屏 1% 亮度下限（`set_display_power` 仍不做 `bl_power=4`） |
 | 2026-12-31 | 行程统计：设置页小时数由 `int(minutes/60)` 改为一位小数与主页对齐（92 分钟 1→1.5，75→1.4）；`trips.py::_local_stats()` 的 PAST WEEK 判定从按单段目录 mtime 改为按 route 最新段 mtime（RTC 回落 3-24 的段不再漏算，12.46→13.28 mi、74→87 分钟）；all 口径不变，distance/时长经 GPS 轨迹核对一致 |
+| 2026-12-31 | 行程统计累计化：`trips.py` 新增 `/data/bp_drive_totals.json` 按 route 存档（只增不减，取 max(存档,当前扫描)），ALL TIME 改读存档求和、PAST WEEK 按存档最新段 mtime 判 7 天；realdata 旧 route 被 loggerd/deleter 回收后累计不再缩水（此前 11 趟 13.68 mi 被回收 3 趟后跌到 8 趟 13.19 km） |

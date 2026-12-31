@@ -36,6 +36,11 @@ class TripsLayout(Widget):
   LOCAL_CACHE_VER = 2
   # 本机补丁（2026-11-12）：原 3600 秒，主页行程统计要等 1 小时才更新，看起来像卡死。改 10 分钟。
   LOCAL_REFRESH_S = 600
+  # 本机补丁（2026-12-31）：累计统计存档（只增不减）。
+  # realdata 会被 loggerd/deleter 按空间回收，旧 route 删掉后 ALL 会缩水；
+  # 这里按 route 把已见过的最终里程/时长落盘，段被回收也不丢累计。
+  LOCAL_TOTALS_PATH = "/data/bp_drive_totals.json"
+  LOCAL_TOTALS_VER = 1
   REQUIRED_KEYS = ("routes", "distance", "minutes")
 
   def __init__(self):
@@ -134,6 +139,30 @@ class TripsLayout(Widget):
     except Exception:
       pass
 
+  def _load_totals(self):
+    """本机补丁（2026-12-31）：读累计存档 {route: {d, s, t}}。"""
+    import os
+    try:
+      if os.path.exists(self.LOCAL_TOTALS_PATH):
+        with io.open(self.LOCAL_TOTALS_PATH, encoding="utf-8") as f:
+          c = json.load(f)
+        if isinstance(c, dict) and c.get("v") == self.LOCAL_TOTALS_VER and isinstance(c.get("routes"), dict):
+          return c["routes"]
+    except Exception:
+      pass
+    return {}
+
+  def _save_totals(self, routes):
+    """本机补丁（2026-12-31）：原子写入累计存档。"""
+    import os
+    try:
+      tmp = self.LOCAL_TOTALS_PATH + ".tmp"
+      with io.open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"v": self.LOCAL_TOTALS_VER, "ts": int(time.time()), "routes": routes}, f)
+      os.replace(tmp, self.LOCAL_TOTALS_PATH)
+    except Exception:
+      pass
+
   def _get_stats(self):
     stats = self._params.get(self.PARAM_KEY)
     if not stats:
@@ -153,13 +182,6 @@ class TripsLayout(Widget):
     import os
 
     now = time.time()
-    dist_m = 0.0
-    routes = 0
-    total_sec = 0.0
-    week_dist_m = 0.0
-    week_routes = 0
-    week_sec = 0.0
-    seen = set()
 
     try:
       from openpilot.tools.lib.logreader import LogReader
@@ -168,7 +190,7 @@ class TripsLayout(Widget):
 
     seg_cache = self._load_seg_cache()
     new_cache = {}
-    segs = []  # (route, mtime, seg_dist_m, seg_sec) —— 供 route 级"近一周"判定（2026-12-31）
+    route_sum = {}  # route -> {"d": 米, "s": 秒, "t": 最新段 mtime}
 
     for d in sorted(glob.glob("/data/media/0/realdata/*")):
       if not os.path.isdir(d):
@@ -218,30 +240,51 @@ class TripsLayout(Widget):
         if scanned:
           new_cache[name] = {"m": mtime, "d": round(seg_dist, 2), "s": round(seg_sec, 1)}
 
-      dist_m += seg_dist
-      total_sec += seg_sec
-      segs.append((route, mtime, seg_dist, seg_sec))
+      st = route_sum.setdefault(route, {"d": 0.0, "s": 0.0, "t": 0})
+      st["d"] += seg_dist
+      st["s"] += seg_sec
+      if mtime > st["t"]:
+        st["t"] = mtime
 
     # 只写回当前仍存在的目录，已被回收的旧条目自动清理，缓存不会无限膨胀
     if new_cache and new_cache != seg_cache:
       self._save_seg_cache(new_cache)
 
-    # BP fix (2026-12-31): "近一周"判定从「单段目录 mtime」改为「route 最新一段的 mtime」。
-    # 本机 RTC 每次开机先回到 3-24（NTP 同步前录的头几段 mtime 全是 3-24 13:46），
-    # 这些段原先被排除在 week 之外，PAST WEEK 少算约 1.3 km / 13 分钟；
-    # 改成 route 级后，只要 route 有段落在近 7 天，整条 route 的段都计入 week。
-    route_mtime = {}
-    for route, mtime, _sd, _ss in segs:
-      if route not in route_mtime or mtime > route_mtime[route]:
-        route_mtime[route] = mtime
-    for route, mtime, seg_dist, seg_sec in segs:
-      in_week = (now - route_mtime[route]) < 7 * 86400
-      if route not in seen:
-        seen.add(route)
-        routes += 1
-        if in_week:
-          week_routes += 1
-      if in_week:
+    # 本机补丁（2026-12-31）：ALL 改为读「只增不减」的累计存档。
+    # - 现存 route：取 max(存档, 当前扫描值)；正在录的 route 随段增加而变大，
+    #   某段被回收导致当前值变小时不缩水。
+    # - 已回收的 route：留在存档里继续计入 ALL，7 天内还计入 WEEK。
+    # - WEEK 按 route 最新段 mtime（存档 t）判 7 天，RTC 回 3-24 的头几段会被 max 盖掉。
+    totals = self._load_totals()
+    changed = False
+    for route, st in route_sum.items():
+      prev = totals.get(route) if isinstance(totals.get(route), dict) else None
+      nd = max(float(prev.get("d") or 0.0), st["d"]) if prev else st["d"]
+      ns = max(float(prev.get("s") or 0.0), st["s"]) if prev else st["s"]
+      nt = max(float(prev.get("t") or 0.0), st["t"]) if prev else st["t"]
+      if prev is None or nd != prev.get("d") or ns != prev.get("s") or int(nt) != prev.get("t"):
+        totals[route] = {"d": round(nd, 2), "s": round(ns, 1), "t": int(nt)}
+        changed = True
+    if changed:
+      self._save_totals(totals)
+
+    dist_m = 0.0
+    total_sec = 0.0
+    routes = 0
+    week_dist_m = 0.0
+    week_sec = 0.0
+    week_routes = 0
+    for st in totals.values():
+      if not isinstance(st, dict):
+        continue
+      seg_dist = float(st.get("d") or 0.0)
+      seg_sec = float(st.get("s") or 0.0)
+      t = float(st.get("t") or 0.0)
+      routes += 1
+      dist_m += seg_dist
+      total_sec += seg_sec
+      if (now - t) < 7 * 86400:
+        week_routes += 1
         week_dist_m += seg_dist
         week_sec += seg_sec
 
