@@ -591,9 +591,11 @@ class LateralAngleExt:
       CC.latActive, self.lane_change)
     self._trim_correction = self.lane_center_trim.correction
 
-    _blendful_nudge = self.blendful_delta(CS, requested_curvature)
-    kappa_cmd += _blendful_nudge
-    self._blendful_diag(_blendful_nudge)
+    # 2026-11-15: 施加已交回 modeld（官方路径）。nudge 现在包含在 CC 的 desired_curvature 里，
+    # 经 b_blend 加权后就是 requested_curvature 的一部分，这里再叠加会变成双份。
+    # 保留 blendful_delta 仅用于门控/诊断（scale、reject、trust），施加量恒为 0。
+    self.blendful_delta(CS, requested_curvature)
+    self._blendful_diag(0.0)
 
     # BluePilot: clip kappa_cmd to current_curvature (measured, from yaw rate) +- CURVATURE_ERROR,
     # mirroring lateral_curv_ext.py's apply_ford_curvature_limits_ext exactly (same formula, same

@@ -53,7 +53,7 @@ MIN_LAT_CONTROL_SPEED = 0.3
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                           lat_action_t: float, long_action_t: float, v_ego: float,
-                          blendful=None) -> log.ModelDataV2.Action:
+                          blendful=None, blendful_guard=None) -> log.ModelDataV2.Action:
   if 'action' not in model_output:
     plan = model_output['plan'][0]
     desired_accel, should_stop = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
@@ -69,17 +69,20 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(1.0, v_ego))**2
     should_stop = (v_ego < 0.3 and desired_accel < 0.1)
+  # 2026-11-15: 恢复 sunnypilot 官方施加路径 —— Blendful 增量直接叠加到 desiredCurvature，
+  # 叠加放在 smooth_value 之前（官方顺序），之后由 controlsd 的 clip_curvature（横向 jerk /
+  # 加速度限速，带 prev 状态连续约束）和车层的 b_blend 混合统一处理。车层不再重复施加。
+  if blendful is not None:
+    _nudge = blendful(desired_curvature)
+    if blendful_guard is not None:
+      _nudge = blendful_guard(_nudge, desired_curvature)
+    desired_curvature += _nudge
+
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
     desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, LAT_SMOOTH_SECONDS)
   else:
     desired_curvature = prev_action.desiredCurvature
-
-  # BluePilot: Blendful 只在这里更新内部状态（供 modelDataV2SP 发布诊断字段），不再把增量写进
-  # desiredCurvature。真正的施加挪到福特 angle 车层 lateral_angle_ext.blendful_delta()，在那里叠加
-  # 才能继承实测曲率偏差 clip、速率限制与 PSCM/DBC 限幅。返回值丢弃。
-  if blendful is not None:
-    blendful(desired_curvature)
 
   return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature),
                                 desiredAcceleration=float(desired_accel),
@@ -383,7 +386,7 @@ def main(demo=False):
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                      partial(blendful.update, model_output, v_ego, blendful_active,
-                                             enabled=blendful_enabled))
+                                             enabled=blendful_enabled), blendful.apply)
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
