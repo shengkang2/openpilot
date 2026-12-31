@@ -583,3 +583,4 @@ AGNOS 18.x 的 `/usr/local/venv` 里 capnproto 是半装状态（dist-info 在�
 | 2026-11-15 | CI 静默（消除构建失败邮件）：① 删除上游调试遗留的 `.github/workflows/test-discourse.yaml.yml`——它是 `on: push` 且不限分支，fork 里没有 `DISCOURSE_*` secrets，每次 push 必然失败；② `.github/workflows/bp7-prebuilt.yaml` 触发条件去掉 `push: bp7*`，只保留 `workflow_dispatch`，`git lfs pull` 加 `continue-on-error`（`.lfsconfig` 指向上游 sunnypilot 的 gitlab LFS，fork 无写权限，源码包里需要的内容已排除 LFS 随源码落地）；③ 核对全部 22 个 workflow，其余 `push` 触发均限定 `master`，推 `bp7*` 不再触发任何自动构建 |
 | 2026-12-31 | 补交 11-15 设备改动：Blendful 车道三态（双线/单线/无线）+ 单线右偏 0.20 m + 无线保持 1.2 s + `apply()`；施加点统一回 modeld 官方路径（车层只做诊断） |
 | 2026-12-31 | 补交 11-15 设备改动：`modeld_v2` 换模型兼容护栏（坏 pkl/缺 slot/冻结输出→自动回退 stock runner）；`blendful_probe` 返回 `apply()` |
+| 2026-12-31 | 补交 11-15 设备改动：息屏改回 `brightness=0`，去掉克隆屏 1% 亮度下限（`set_display_power` 仍不做 `bl_power=4`） |

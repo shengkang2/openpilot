@@ -371,11 +371,7 @@ class Device(DeviceSP):
       brightness = DeviceSP.set_onroad_brightness(ui_state, self._awake, brightness)
 
     if not self._awake:
-      # BP fix (2026-10-29): this unit has a clone (aftermarket) panel whose backlight IC
-      # occasionally fails to come back after a full shutdown: brightness writes are accepted
-      # but the panel stays dark until a power cycle. Never drive it fully off; keep the
-      # lowest usable level instead so the IC stays alive and touch wake always works.
-      brightness = BACKLIGHT_SLEEP
+      brightness = 0
 
     if brightness != self._last_brightness:
       self._brightness_target = brightness

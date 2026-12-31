@@ -283,9 +283,9 @@ class Tici(HardwareBase):
                          bottomSoc=bottomSoc)
 
   def set_display_power(self, on):
-    # BP修复(2026-10-28): 本机为克隆触摸屏，写 bl_power=4(FB_BLANK_POWERDOWN) 会让触摸
-    # 控制器随面板一起掉线，息屏后触摸无法唤醒 -> 永久黑屏（只能断电恢复）。
-    # 因此永不做 powerdown，息屏统一由 brightness=0 实现，面板保持供电、触摸可唤醒。
+    # 本机内核判定为 clone touch (samsung_i2c_touchpanel: clone touch detected)：写
+    # bl_power=4 (FB_BLANK_POWERDOWN) 会让克隆触摸 IC 偶发唤不醒 -> 开机黑屏、点击不亮，
+    # 只能断电恢复。故永不做 powerdown，统一写 0；熄屏仅由 brightness=0 实现（不加 1% 下限）。
     try:
       with open("/sys/class/backlight/panel0-backlight/bl_power", "w") as f:
         f.write("0")
@@ -297,9 +297,7 @@ class Tici(HardwareBase):
       with open("/sys/class/backlight/panel0-backlight/max_brightness") as f:
         max_brightness = float(f.read().strip())
 
-      # BP: clone panel backlight IC must never be fully shut down
-      percentage = max(float(percentage), 1.0)
-      val = int(percentage * (max_brightness / 100.))
+      val = int(float(percentage) * (max_brightness / 100.))
       with open("/sys/class/backlight/panel0-backlight/brightness", "w") as f:
         f.write(str(val))
     except Exception:
