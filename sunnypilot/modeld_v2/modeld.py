@@ -17,6 +17,7 @@ if USBGPU:
 import pickle
 import time
 import numpy as np
+from tinygrad.tensor import Tensor  # L2: module-level for _normalize_captured_tensors (Kevin compat)
 import cereal.messaging as messaging
 from cereal import car, custom, log
 from setproctitle import setproctitle
@@ -65,6 +66,37 @@ def _find_driving_pkl(bundle):
     return pkl_path
 
 
+def _normalize_captured_tensors(obj) -> None:
+  """Ensure pickled TinyJit return tensors have slots expected by the current Tensor API.
+
+  Packed models compiled on nearby tinygrad builds may restore Tensors without
+  requires_grad/grad initialized (slots left unset). That breaks .numpy().
+  """
+  if isinstance(obj, Tensor):
+    if not hasattr(obj, 'requires_grad'):
+      object.__setattr__(obj, 'requires_grad', False)
+    if not hasattr(obj, 'grad'):
+      object.__setattr__(obj, 'grad', None)
+  elif isinstance(obj, dict):
+    for value in obj.values():
+      _normalize_captured_tensors(value)
+  elif isinstance(obj, (list, tuple)):
+    for value in obj:
+      _normalize_captured_tensors(value)
+  else:
+    captured = getattr(obj, 'captured', None)
+    if captured is not None:
+      _normalize_captured_tensors(captured.ret)
+
+
+def _reset_to_stock_runner(reason: str) -> None:
+  """Drop ActiveBundle so manager starts stock modeld (needed for calibration)."""
+  cloudlog.error(reason)
+  params = Params()
+  params.remove("ModelManager_ActiveBundle")
+  params.put("ModelRunnerTypeCache", int(custom.ModelManagerSP.Runner.stock), block=True)
+
+
 class FrameMeta:
   frame_id: int = 0
   timestamp_sof: int = 0
@@ -99,7 +131,10 @@ class ModelState(ModelStateBase):
     self.PLANPLUS_CONTROL: float = 1.0
 
     pkl_path = _find_driving_pkl(model_bundle)
-    assert pkl_path is not None, "No driving pkl found — all models must be compiled with compile_modeld.py"
+    if pkl_path is None:
+      # L2 (Kevin compat): stale ActiveBundle / runner cache must not crash-loop modeld.
+      _reset_to_stock_runner("No driving pkl found for active bundle; resetting to stock runner")
+      raise FileNotFoundError("No driving pkl found — select the model again or use Default")
     self._init_combined(pkl_path, cam_w, cam_h, model_bundle)
 
   def _init_combined(self, pkl_path, cam_w, cam_h, bundle):
@@ -111,7 +146,14 @@ class ModelState(ModelStateBase):
     from openpilot.common.file_chunker import read_file_chunked
 
     cloudlog.warning(f"loading combined pkl: {pkl_path}")
-    jits = pickle.loads(read_file_chunked(pkl_path))
+    try:
+      jits = pickle.loads(read_file_chunked(pkl_path))
+    except Exception as e:
+      # L2: catches UnpicklingError from new SPTGPLN1 containers (e.g. Pop) as well as
+      # nearby-tinygrad load failures -> fall back to stock instead of exit=1 crash-loop.
+      cloudlog.exception(f"failed to load driving pkl {pkl_path}: {e}")
+      _reset_to_stock_runner(f"failed to load driving pkl {pkl_path}; resetting to stock runner")
+      raise
 
     self.DEV = Device.DEFAULT
 
@@ -165,6 +207,9 @@ class ModelState(ModelStateBase):
 
     self._run_policy = jits[(cam_w, cam_h)]['run_policy']
     self._warp_enqueue = jits[(cam_w, cam_h)]['warp_enqueue']
+    # L2 (Kevin compat): nearby-tinygrad pickles may restore Tensors without grad slots.
+    _normalize_captured_tensors(self._run_policy)
+    _normalize_captured_tensors(self._warp_enqueue)
     road_name = next(k for k in self._vision_input_names if 'big' not in k)
     yuv_size = self.frame_buf_params[road_name][3]
     self._warp_enqueue(
@@ -172,6 +217,60 @@ class ModelState(ModelStateBase):
       frame=Tensor(np.zeros(yuv_size, dtype=np.uint8), device=self.DEV).contiguous().realize(),
       big_frame=Tensor(np.zeros(yuv_size, dtype=np.uint8), device=self.DEV).contiguous().realize())
 
+    # L2 (Kevin compat): the self-test writes numpy_inputs/full_frames/_blob_cache; restore them after.
+    _saved_np = {k: v.copy() for k, v in self.numpy_inputs.items()}
+    _saved_ff = dict(self.full_frames)
+    _saved_blob = dict(self._blob_cache)
+    try:
+      _responds = self._outputs_respond_to_frames()
+    finally:
+      self.numpy_inputs.update(_saved_np)
+      self.full_frames.clear(); self.full_frames.update(_saved_ff)
+      self._blob_cache.clear(); self._blob_cache.update(_saved_blob)
+
+    if not _responds:
+      _reset_to_stock_runner(
+        f"driving pkl {pkl_path} produces frozen outputs on this tinygrad; resetting to stock runner")
+      raise RuntimeError("Incompatible tinygrad model pickle (frozen outputs)")
+
+  def _outputs_respond_to_frames(self) -> bool:
+    """True if two different synthetic frames change model outputs."""
+    class _FakeBuf:
+      def __init__(self, data: np.ndarray):
+        self.data = data
+
+    def _run_with_fill(fill: int) -> np.ndarray | None:
+      bufs = {
+        name: _FakeBuf(np.full(self.frame_buf_params[name][3], fill, dtype=np.uint8))
+        for name in self.vision_input_names
+      }
+      transforms = {name: np.eye(3, dtype=np.float32) for name in self.vision_input_names}
+      inputs: dict[str, np.ndarray] = {
+        self.desire_key: np.zeros(self.constants.DESIRE_LEN, dtype=np.float32),
+        'traffic_convention': np.array([1.0, 0.0], dtype=np.float32),
+      }
+      if 'lateral_control_params' in self.numpy_inputs:
+        inputs['lateral_control_params'] = np.array([10.0, 0.1], dtype=np.float32)
+      if 'action_t' in self.numpy_inputs:
+        inputs['action_t'] = np.array([0.1, 0.1], dtype=np.float32)
+      out = self.run(bufs, transforms, inputs, prepare_only=False)
+      if out is None or 'pose' not in out:
+        return None
+      chunks = [out['pose'].reshape(-1)]
+      for key in ('plan', 'lane_lines', 'hidden_state'):
+        if key in out:
+          chunks.append(out[key].reshape(-1)[:64])
+      return np.concatenate(chunks)
+
+    try:
+      a = _run_with_fill(0)
+      b = _run_with_fill(255)
+    except Exception:
+      cloudlog.exception("tinygrad smoke test raised; fail-open, keep model")
+      return True
+    if a is None or b is None:
+      return True
+    return bool(np.max(np.abs(a - b)) > 1e-4)
 
   @property
   def mlsim(self) -> bool:
@@ -300,7 +399,14 @@ def main(demo=False):
     cloudlog.warning(f"connected extra cam with buffer size: {vipc_client_extra.buffer_len} ({vipc_client_extra.width} x {vipc_client_extra.height})")
 
   cloudlog.warning("loading model")
-  model = ModelState(cam_w=vipc_client_main.width, cam_h=vipc_client_main.height)
+  try:
+    model = ModelState(cam_w=vipc_client_main.width, cam_h=vipc_client_main.height)
+  except Exception as e:
+    # L2 (Kevin compat): last line of defense before a manager restart-loop.
+    # Any init failure (bad container, missing pkl, frozen outputs, incompatible
+    # tinygrad) must write stock runner first, then exit with a clean nonzero code.
+    _reset_to_stock_runner(f"modeld_v2 init failed: {type(e).__name__}: {e}")
+    raise SystemExit(1)
   cloudlog.warning("models loaded, modeld starting")
 
   # messaging
@@ -346,8 +452,10 @@ def main(demo=False):
   model_output = None
 
   def blendful_probe(curvature: float) -> float:
-    blendful.update(model_output, v_ego, blendful_active, curvature, enabled=blendful_enabled)
-    return 0.0
+    # 2026-11-15: 施加点统一到 modeld（车层已改为只做诊断）。这里原来恒返回 0.0、
+    # 依赖车层 kappa_cmd +=；车层改成诊断后，tinygrad 模型下 Blendful 会完全不生效。
+    _nudge = blendful.update(model_output, v_ego, blendful_active, curvature, enabled=blendful_enabled)
+    return blendful.apply(_nudge, curvature)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
